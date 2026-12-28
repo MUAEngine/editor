@@ -181,6 +181,14 @@ fn split_glb(bytes: &[u8]) -> Result<(String, Option<Vec<u8>>), String> {
 
 /// The stand-in for a model that would not load, and for a node with none.
 ///
+/// A plain unit box, for tests that need geometry without a file behind it.
+#[cfg(test)]
+#[must_use]
+pub fn unit_box(name: &str) -> Model {
+    let (vertices, indices) = box_mesh(Vec3::new(0.5, 0.5, 0.5), [200, 200, 200, 255]);
+    Model { name: name.to_owned(), path: format!("<{name}>"), vertices, indices, problem: None }
+}
+
 /// A unit box in magenta — the colour every renderer has used for "missing"
 /// since the 1990s, because nothing in real content is that colour by accident.
 #[must_use]

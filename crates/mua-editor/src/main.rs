@@ -173,6 +173,13 @@ struct Editor {
     camera: Camera,
     /// Vertices for one frame of 3D, rebuilt each frame and reused.
     geometry: (Vec<mua_rhi::Vertex>, Vec<u32>),
+    /// Which node owns which slice of `geometry.1`, in draw order.
+    ///
+    /// Picking walks this rather than the scene: the triangles are already in
+    /// world space here, so a click tests exactly what is on screen — a node
+    /// drawn in the wrong place is picked in the wrong place too, which is the
+    /// honest answer.
+    spans: Vec<(NodeId, std::ops::Range<usize>)>,
     /// The pointer, snapshotted during `update`.
     ///
     /// `RenderContext` does not carry input — rendering is not supposed to
@@ -203,6 +210,7 @@ impl Editor {
             history: History::new(),
             camera: Camera::default(),
             geometry: (Vec::new(), Vec::new()),
+            spans: Vec::new(),
             ir: SceneIr::new(),
             pointer: mua_gui::Input::default(),
         };
@@ -431,6 +439,46 @@ impl Editor {
         self.camera.distance = (radius * 2.5).max(Camera::MIN_DISTANCE);
     }
 
+    /// The node drawn under a pixel, and how far away it is.
+    ///
+    /// Tests the triangles the viewport actually drew, in world space, nearest
+    /// first. That is slower than a bounding-volume hierarchy and exactly
+    /// right here: an editor scene is thousands of triangles, a click happens
+    /// when a person moves their hand, and a pick that disagrees with what is
+    /// on screen is worse than one that takes a millisecond.
+    fn pick(&self, x: f32, y: f32, width: u32, height: u32) -> Option<(NodeId, f32)> {
+        let _scope = profile::scope("editor.pick");
+        let ray = mua_math::ray_through_pixel(
+            &self.camera.matrix(width, height),
+            x,
+            y,
+            mua_math::Viewport::new(width, height),
+        )?;
+        let (vertices, indices) = &self.geometry;
+
+        let mut best: Option<(NodeId, f32)> = None;
+        for (node, span) in &self.spans {
+            for triangle in indices[span.clone()].chunks_exact(3) {
+                let [a, b, c] =
+                    [triangle[0], triangle[1], triangle[2]].map(|i| vertices[i as usize].position);
+                let Some(t) = mua_math::intersect_triangle(ray, a, b, c) else { continue };
+                if best.is_none_or(|(_, nearest)| t < nearest) {
+                    best = Some((*node, t));
+                }
+            }
+        }
+        best
+    }
+
+    /// Selects whatever is under the pixel, or clears the selection.
+    ///
+    /// Clicking empty space deselects rather than keeping the last selection,
+    /// because the alternative is a HUD describing a node the person stopped
+    /// thinking about two clicks ago.
+    fn pick_at(&mut self, x: f32, y: f32, width: u32, height: u32) {
+        self.selected = self.pick(x, y, width, height).map(|(node, _)| node);
+    }
+
     /// Rebuilds one frame of 3D geometry from the lowered scene.
     ///
     /// Every item's vertices are transformed on the CPU into one buffer, so
@@ -444,8 +492,10 @@ impl Editor {
         // of the editor while filling it. Put back at the end, which is what
         // keeps the allocation across frames.
         let (mut vertices, mut indices) = std::mem::take(&mut self.geometry);
+        let mut spans = std::mem::take(&mut self.spans);
         vertices.clear();
         indices.clear();
+        spans.clear();
 
         let selected = self.current();
         for item in self.ir.items() {
@@ -499,10 +549,13 @@ impl Editor {
                     color,
                 });
             }
+            let first = indices.len();
             indices.extend(source_indices.iter().map(|i| base + i));
+            spans.push((item.node, first..indices.len()));
         }
         profile::counter("editor.vertices").set(vertices.len() as u64);
         self.geometry = (vertices, indices);
+        self.spans = spans;
     }
 
     /// Depth of a node, for the outliner's indentation.
@@ -733,6 +786,17 @@ impl Game for Editor {
             wheel: ctx.input.wheel(),
         };
 
+        // Clicking in the viewport selects what is under the pointer — unless
+        // the UI wants the click, in which case it belongs to the panel and
+        // acting on it here would both press the button and pick through it.
+        //
+        // Against the geometry the last frame drew, which is a frame stale and
+        // correct: a person clicks what they can see, and what they can see is
+        // the last frame.
+        if ctx.input.button_pressed(Button::Left) && !self.gui.wants_pointer() {
+            self.pick_at(mouse.x, mouse.y, ctx.size.0, ctx.size.1);
+        }
+
         // Lowering every frame, which the measurement says is free.
         self.ir.lower(&self.scene);
     }
@@ -839,6 +903,7 @@ mod tests {
             history: History::new(),
             camera: Camera::default(),
             geometry: (Vec::new(), Vec::new()),
+            spans: Vec::new(),
             ir: SceneIr::new(),
             pointer: mua_gui::Input::default(),
         };
@@ -1268,5 +1333,132 @@ mod tests {
 
         ui_frame(&mut editor, 640.0, 400.0, false);
         assert!(!editor.gui.wants_pointer(), "out in the viewport");
+    }
+    /// A scene of two boxes side by side, with geometry built and ready to
+    /// pick against.
+    fn two_boxes() -> Editor {
+        let mut editor = editor();
+        editor.scene = Scene::new();
+        let left =
+            editor.scene.add_root("left", Transform::from_translation(Vec3::new(-2.0, 0.0, 0.0)));
+        let right =
+            editor.scene.add_root("right", Transform::from_translation(Vec3::new(2.0, 0.0, 0.0)));
+        for id in [left, right] {
+            if let Some(node) = editor.scene.node_mut(id) {
+                node.meshes = vec![0];
+            }
+        }
+        editor.loaded = vec![models::unit_box("box")];
+        editor.camera = Camera::default();
+        editor.ir.lower(&editor.scene);
+        editor.build_geometry();
+        editor
+    }
+
+    /// The pixel a world point lands on, under the test camera.
+    fn pixel_of(editor: &Editor, point: Vec3, width: u32, height: u32) -> (f32, f32) {
+        let clip = editor.camera.matrix(width, height).mul_vec4(point.extend(1.0));
+        let ndc = Vec3::new(clip.x / clip.w, clip.y / clip.w, clip.z / clip.w);
+        (
+            (ndc.x * 0.5 + 0.5) * width as f32 - 0.5,
+            (1.0 - (ndc.y * 0.5 + 0.5)) * height as f32 - 0.5,
+        )
+    }
+
+    #[test]
+    fn clicking_a_box_picks_that_box() {
+        let mut editor = two_boxes();
+        let order: Vec<NodeId> = editor.scene.iter_depth_first().collect();
+
+        for (index, centre) in
+            [Vec3::new(-2.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 0.0)].iter().enumerate()
+        {
+            let (x, y) = pixel_of(&editor, *centre, 800, 600);
+            editor.pick_at(x, y, 800, 600);
+            assert_eq!(editor.selected, Some(order[index]), "clicking {centre:?}");
+        }
+    }
+
+    #[test]
+    fn clicking_empty_space_clears_the_selection() {
+        // Otherwise the inspector keeps describing a node the person stopped
+        // thinking about two clicks ago.
+        let mut editor = two_boxes();
+        editor.selected = Some(editor.scene.roots()[0]);
+        editor.pick_at(2.0, 2.0, 800, 600);
+        assert_eq!(editor.selected, None);
+    }
+
+    #[test]
+    fn the_nearer_box_wins_when_two_overlap() {
+        // The test the loop exists for: without comparing distances, picking
+        // returns whichever node happened to be drawn first.
+        let mut editor = editor();
+        editor.scene = Scene::new();
+        let far =
+            editor.scene.add_root("far", Transform::from_translation(Vec3::new(0.0, 0.0, -4.0)));
+        let near =
+            editor.scene.add_root("near", Transform::from_translation(Vec3::new(0.0, 0.0, 4.0)));
+        for id in [far, near] {
+            if let Some(node) = editor.scene.node_mut(id) {
+                node.meshes = vec![0];
+            }
+        }
+        editor.loaded = vec![models::unit_box("box")];
+        // Straight down the Z axis, so the two are exactly behind one another.
+        // The default camera is an angled orbit view and they would not
+        // overlap at all.
+        editor.camera = Camera { yaw: 0.0, pitch: 0.0, distance: 12.0, target: Vec3::ZERO };
+        editor.ir.lower(&editor.scene);
+        editor.build_geometry();
+
+        // The eye is at +Z looking at the origin, so "near" is in front.
+        let (x, y) = pixel_of(&editor, Vec3::ZERO, 800, 600);
+        let (picked, _) = editor.pick(x, y, 800, 600).expect("something under the pointer");
+        assert_eq!(picked, near, "the near box, not whichever was drawn first");
+
+        // And from the other side, the other one.
+        editor.camera.orbit(std::f32::consts::PI, 0.0);
+        let (x, y) = pixel_of(&editor, Vec3::ZERO, 800, 600);
+        let (picked, _) = editor.pick(x, y, 800, 600).expect("something under the pointer");
+        assert_eq!(picked, far);
+    }
+
+    #[test]
+    fn a_hidden_node_cannot_be_picked() {
+        // It is not drawn, so clicking where it would have been must find
+        // whatever is actually visible there — nothing.
+        let mut editor = two_boxes();
+        let left = editor.scene.roots()[0];
+        editor.selected = Some(left);
+        editor.toggle_visible();
+        editor.ir.lower(&editor.scene);
+        editor.build_geometry();
+
+        let (x, y) = pixel_of(&editor, Vec3::new(-2.0, 0.0, 0.0), 800, 600);
+        assert_eq!(editor.pick(x, y, 800, 600), None);
+    }
+
+    #[test]
+    fn picking_follows_the_camera() {
+        // The pick uses the same matrix the viewport drew with, so orbiting
+        // moves what is under a fixed pixel.
+        let mut editor = two_boxes();
+        let (x, y) = pixel_of(&editor, Vec3::new(-2.0, 0.0, 0.0), 800, 600);
+        let before = editor.pick(x, y, 800, 600).map(|(n, _)| n);
+        assert!(before.is_some());
+
+        editor.camera.orbit(std::f32::consts::PI, 0.0);
+        let after = editor.pick(x, y, 800, 600).map(|(n, _)| n);
+        assert_ne!(before, after, "the same pixel now shows the other box");
+    }
+
+    #[test]
+    fn picking_a_scene_with_no_geometry_is_not_a_panic() {
+        let mut editor = editor();
+        editor.loaded.clear();
+        editor.geometry = (Vec::new(), Vec::new());
+        editor.spans.clear();
+        assert_eq!(editor.pick(400.0, 300.0, 800, 600), None);
     }
 }
