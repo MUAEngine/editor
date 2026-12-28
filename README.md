@@ -28,6 +28,8 @@ make run ARGS="scenes/room.json"   # open one
 | arrows, right-drag | orbit the camera |
 | wheel | zoom |
 | `space` | frame the selection |
+| click | select what is under the pointer |
+| drag a handle | move along that axis |
 
 ---
 
@@ -125,12 +127,58 @@ place; a loud box is a question the editor can answer, and the inspector answers
 it — the failure's reason sits under the model's name, and the status line
 counts them.
 
+## Picking tests what is drawn, not what is stored
+
+A click shoots a ray through the pixel and walks the triangles the
+viewport actually drew, in world space, nearest first. A node drawn in the
+wrong place is therefore picked in the wrong place too — which is the honest
+answer, and the one that makes picking useful for finding out *why* something
+looks wrong.
+
+Brute force over every triangle, deliberately. An editor scene is thousands of
+triangles and a click happens at human speed; a bounding-volume hierarchy here
+would be a cache to keep correct for no measurable gain. `build_geometry`
+already walks every visible item, so it records which node owns which slice of
+the index buffer and picking walks that.
+
+The click is ignored when the UI wants the pointer. Without that, clicking the
+outliner both presses the row and picks through the panel behind it — the
+oldest bug in immediate-mode UI integration, and the reason `mua-gui` grew a
+`wants_pointer`.
+
+## The gizmo is geometry
+
+Three handles, red/green/blue for X/Y/Z. They are built into their own buffer,
+drawn with an untextured **overlay** pass so a handle inside the object it
+moves is still grabbable, and hit-tested with the same ray/triangle test
+picking uses — tested *before* the scene, matching the draw order. The handle
+you can see is the handle you can click.
+
+Four things that are not obvious, each with a test:
+
+- **The axis runs through where the drag started**, not where the node is now.
+  Re-deriving it from the moved node each frame makes the handle chase the
+  pointer and accelerate away from it.
+- **The grip point stays under the pointer.** Grabbing the end of a handle and
+  releasing must not jump the node's origin to the cursor.
+- **A world delta is converted into the parent's space**, because the handle is
+  world-aligned and the translation is not. A rotated parent sends the node
+  sideways otherwise.
+- **A handle seen end-on refuses the drag.** Every point on it is equally close,
+  so the parameter is meaningless and an unguarded divide flings the node to
+  infinity.
+
+One drag is one undo, recorded on the first movement — clicking a handle and
+letting go is not an edit, and an undo stack with no-ops in it is one nobody
+trusts.
+
 ## What is not here yet
 
 - **No drag-and-drop reparenting.** `Scene::reparent` already refuses cycles,
   which is the part that would have bitten.
-- **No gizmos.** Moving is keyboard-only; a translate handle needs picking,
-  which needs a ray against the lowered scene — straightforward, not yet here.
+- **Translate only.** No rotate ring, no scale box. The same machinery
+  carries both; neither is written.
+- **No multiple selection**, so no moving a group.
 - **No material or texture editing.** The viewport shades by vertex colour; a
   model's textures are loaded by `mua-assets` and not yet bound here.
 - **Undo does not cover the camera**, deliberately. Undoing a nudge and finding
