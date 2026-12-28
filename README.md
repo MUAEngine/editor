@@ -24,6 +24,10 @@ make run ARGS="scenes/room.json"   # open one
 | `n` | add a child | 
 | `backspace` | remove it and its subtree |
 | `ctrl+s` / `ctrl+o` | save / reload |
+| `ctrl+z` / `ctrl+y` | undo / redo |
+| arrows, right-drag | orbit the camera |
+| wheel | zoom |
+| `space` | frame the selection |
 
 ---
 
@@ -79,18 +83,58 @@ immediate-mode UI is built *during* the draw and genuinely needs it, so the
 editor snapshots the pointer during `update` rather than reaching sideways for
 it. One field, and the layering stays true.
 
+## The viewport is a perspective camera, and one draw call
+
+An orbit camera, and every visible item's vertices transformed on the CPU into
+one buffer each frame. That is the opposite of what a game should do and exactly
+right here: the scene is small, the camera moves constantly, and a buffer that
+is rebuilt from scratch cannot be stale. The lowering it draws measures at
+0.025 µs/node, so a 6,000-node scene costs 0.9% of a frame — there is nothing to
+cache yet.
+
+The buffer is taken out of the editor with `mem::take` for the duration of the
+build and put back at the end, which keeps the allocation across frames. A test
+asserts the pointer does not move over a hundred rebuilds, because a
+reallocation per frame is a stutter per frame.
+
+## Undo is a stack of whole documents
+
+Sixty-four snapshots, each a `Document` — not a diff, not a command log. A scene
+file is kilobytes and an editor action is rare, so the cheap thing to reason
+about wins over the cheap thing to run. The alternative, an inverse operation
+per edit, is a second implementation of every edit and the place undo bugs live.
+
+Two details that are not obvious:
+
+- **A held key is one undo, not sixty.** Transform edits within 400 ms coalesce
+  into the one before them. Structural edits never coalesce — deleting two nodes
+  is two undos.
+- **Selection is restored by row, not by handle.** Restoring rebuilds the scene,
+  so every `NodeId` is new and a stored handle would point at nothing. The
+  depth-first row survives, and it is what a person is actually looking at.
+
+## A model that will not load is a magenta box
+
+Model references resolve through a VFS mounted on the scene file's own folder,
+so `models/crate.glb` means what a person means by it, and `../../.ssh/id_rsa`
+is refused by the mount rather than by a check someone has to remember.
+
+A model that fails to load becomes a **magenta box carrying the reason**, and
+the scene opens anyway. Absence is indistinguishable from a node in the wrong
+place; a loud box is a question the editor can answer, and the inspector answers
+it — the failure's reason sits under the model's name, and the status line
+counts them.
+
 ## What is not here yet
 
-- **The viewport is a plan view**, not a perspective camera. It shows the
-  hierarchy's effect — move a parent and its children follow — which is what the
-  editor is for today. A 3D viewport changes nothing above it.
-- **No undo.** The data model for it is the `Document`, and
-  [Mitsuba's `ParameterTable`](https://github.com/MUAEngine/study/blob/main/teardowns/mitsuba3.md)
-  is the shape to copy: a flattened dotted-key view with dirty propagation.
 - **No drag-and-drop reparenting.** `Scene::reparent` already refuses cycles,
   which is the part that would have bitten.
-- **No model loading in the editor.** The format references models by name; the
-  editor does not yet resolve them to geometry.
+- **No gizmos.** Moving is keyboard-only; a translate handle needs picking,
+  which needs a ray against the lowered scene — straightforward, not yet here.
+- **No material or texture editing.** The viewport shades by vertex colour; a
+  model's textures are loaded by `mua-assets` and not yet bound here.
+- **Undo does not cover the camera**, deliberately. Undoing a nudge and finding
+  the view moved is worse than losing the view.
 
 ## Related
 

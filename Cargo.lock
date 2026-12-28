@@ -91,7 +91,7 @@ dependencies = [
 [[package]]
 name = "mua-app"
 version = "2027.1.0"
-source = "git+https://github.com/MUAEngine/app?branch=main#cd6b9e7061c434ba4cb2f5c4bb4ab2cc0dab2e2d"
+source = "git+https://github.com/MUAEngine/app?branch=main#154396f7203cec6e077bb04c568b52522b68be60"
 dependencies = [
  "mua-audio",
  "mua-audio-out",
@@ -143,13 +143,16 @@ name = "mua-editor"
 version = "2027.1.0"
 dependencies = [
  "mua-app",
+ "mua-assets",
  "mua-gui",
  "mua-math",
  "mua-platform",
  "mua-profile",
  "mua-rhi",
+ "mua-rhi-gl",
  "mua-scene",
  "mua-sprite",
+ "mua-vfs",
 ]
 
 [[package]]
@@ -186,7 +189,7 @@ source = "git+https://github.com/MUAEngine/core?branch=main#150bc3fb8031b9c92973
 [[package]]
 name = "mua-rhi"
 version = "2027.1.0"
-source = "git+https://github.com/MUAEngine/render?branch=main#31985776b5523d883967fe898d6670c2d17a00fb"
+source = "git+https://github.com/MUAEngine/render?branch=main#ab557ba69aa238640d1bdeb8b2c786f2151f6dea"
 dependencies = [
  "mua-math",
 ]
@@ -194,7 +197,7 @@ dependencies = [
 [[package]]
 name = "mua-rhi-cpu"
 version = "2027.1.0"
-source = "git+https://github.com/MUAEngine/render?branch=main#31985776b5523d883967fe898d6670c2d17a00fb"
+source = "git+https://github.com/MUAEngine/render?branch=main#ab557ba69aa238640d1bdeb8b2c786f2151f6dea"
 dependencies = [
  "mua-math",
  "mua-rhi",
@@ -203,7 +206,7 @@ dependencies = [
 [[package]]
 name = "mua-rhi-gl"
 version = "2027.1.0"
-source = "git+https://github.com/MUAEngine/render?branch=main#31985776b5523d883967fe898d6670c2d17a00fb"
+source = "git+https://github.com/MUAEngine/render?branch=main#ab557ba69aa238640d1bdeb8b2c786f2151f6dea"
 dependencies = [
  "glow",
  "khronos-egl",
@@ -226,11 +229,16 @@ dependencies = [
 [[package]]
 name = "mua-sprite"
 version = "2027.1.0"
-source = "git+https://github.com/MUAEngine/render?branch=main#31985776b5523d883967fe898d6670c2d17a00fb"
+source = "git+https://github.com/MUAEngine/render?branch=main#ab557ba69aa238640d1bdeb8b2c786f2151f6dea"
 dependencies = [
  "mua-math",
  "mua-rhi",
 ]
+
+[[package]]
+name = "mua-vfs"
+version = "2027.1.0"
+source = "git+https://github.com/MUAEngine/core?branch=main#150bc3fb8031b9c929736522ff8ffdf8f979958c"
 
 [[package]]
 name = "pin-project-lite"

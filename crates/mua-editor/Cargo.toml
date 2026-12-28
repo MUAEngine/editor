@@ -19,6 +19,9 @@ mua-app.workspace     = true
 mua-platform.workspace = true
 mua-profile.workspace = true
 mua-rhi.workspace     = true
+mua-rhi-gl.workspace  = true
+mua-assets.workspace  = true
+mua-vfs.workspace     = true
 
 [[bin]]
 name = "mua-editor"
