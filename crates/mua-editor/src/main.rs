@@ -141,6 +141,59 @@ fn content_vfs(scene_path: &std::path::Path) -> mua_vfs::Vfs {
     vfs
 }
 
+/// One of the three axes a translate handle moves along.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+impl Axis {
+    /// All three, in the order they are drawn and hit-tested.
+    const ALL: [Self; 3] = [Self::X, Self::Y, Self::Z];
+
+    /// The world direction it moves along.
+    const fn direction(self) -> Vec3 {
+        match self {
+            Self::X => Vec3::new(1.0, 0.0, 0.0),
+            Self::Y => Vec3::new(0.0, 1.0, 0.0),
+            Self::Z => Vec3::new(0.0, 0.0, 1.0),
+        }
+    }
+
+    /// Red, green, blue — the convention every 3D tool shares. A person who
+    /// has used one knows which handle is which before reading anything.
+    const fn color(self) -> [u8; 4] {
+        match self {
+            Self::X => [220, 70, 70, 255],
+            Self::Y => [80, 200, 90, 255],
+            Self::Z => [70, 120, 230, 255],
+        }
+    }
+}
+
+/// A translate drag in progress.
+#[derive(Clone, Copy, Debug)]
+struct Drag {
+    axis: Axis,
+    /// What is being moved. Held so a drag survives the selection changing
+    /// under it — which it cannot do today, and would be a silent disaster if
+    /// it ever could.
+    node: NodeId,
+    /// Where on the axis the drag started, so the handle keeps the grip point
+    /// under the pointer instead of snapping its origin there.
+    grip: f32,
+    /// The node's local translation when the drag began.
+    from: Vec3,
+    /// Whether the undo snapshot has been taken yet.
+    ///
+    /// Taken on the first movement, not on the press: clicking a handle and
+    /// letting go without moving is not an edit, and an undo stack full of
+    /// those is an undo stack nobody trusts.
+    recorded: bool,
+}
+
 /// The eight corners of a unit box, as per-axis "use the low bound" flags.
 const CORNERS: [[bool; 3]; 8] = [
     [false, false, false],
@@ -173,6 +226,12 @@ struct Editor {
     camera: Camera,
     /// Vertices for one frame of 3D, rebuilt each frame and reused.
     geometry: (Vec<mua_rhi::Vertex>, Vec<u32>),
+    /// The gizmo's own geometry, drawn after the scene and on top of it.
+    gizmo: (Vec<mua_rhi::Vertex>, Vec<u32>),
+    /// Which axis owns which slice of `gizmo.1`.
+    gizmo_spans: Vec<(Axis, std::ops::Range<usize>)>,
+    /// The drag in progress, if any.
+    drag: Option<Drag>,
     /// Which node owns which slice of `geometry.1`, in draw order.
     ///
     /// Picking walks this rather than the scene: the triangles are already in
@@ -211,6 +270,9 @@ impl Editor {
             camera: Camera::default(),
             geometry: (Vec::new(), Vec::new()),
             spans: Vec::new(),
+            gizmo: (Vec::new(), Vec::new()),
+            gizmo_spans: Vec::new(),
+            drag: None,
             ir: SceneIr::new(),
             pointer: mua_gui::Input::default(),
         };
@@ -479,6 +541,184 @@ impl Editor {
         self.selected = self.pick(x, y, width, height).map(|(node, _)| node);
     }
 
+    /// Where the translate handle sits, in world space.
+    fn gizmo_origin(&self) -> Option<Vec3> {
+        let id = self.current()?;
+        Some(self.scene.world_matrix(id)?.transform_point3(Vec3::ZERO))
+    }
+
+    /// How long the handles are, in world units.
+    ///
+    /// Proportional to the camera's distance, so the gizmo keeps roughly the
+    /// same size on screen whatever it is attached to. A handle measured in
+    /// world units is a speck on a terrain tile and swallows a doorknob.
+    fn gizmo_scale(&self) -> f32 {
+        self.camera.distance * 0.18
+    }
+
+    /// Rebuilds the handle geometry for this frame.
+    fn build_gizmo(&mut self) {
+        let (mut vertices, mut indices) = std::mem::take(&mut self.gizmo);
+        let mut spans = std::mem::take(&mut self.gizmo_spans);
+        vertices.clear();
+        indices.clear();
+        spans.clear();
+
+        if let Some(origin) = self.gizmo_origin() {
+            let length = self.gizmo_scale();
+            // Fat enough to grab. A handle one pixel wide is a handle that
+            // takes three tries, and the thickness is what the ray tests
+            // against — so it is the hit-box as well as the look.
+            let thickness = length * 0.06;
+
+            for axis in Axis::ALL {
+                let direction = axis.direction();
+                let half = direction * (length * 0.5)
+                    + Vec3::new(
+                        if axis == Axis::X { 0.0 } else { thickness },
+                        if axis == Axis::Y { 0.0 } else { thickness },
+                        if axis == Axis::Z { 0.0 } else { thickness },
+                    );
+                let lit = if self.drag.is_some_and(|d| d.axis == axis) {
+                    // The grabbed axis goes white, so a drag says which one it
+                    // took — the commonest confusion with a gizmo is dragging
+                    // the axis next to the one you meant.
+                    [255, 255, 255, 255]
+                } else {
+                    axis.color()
+                };
+                let (shaft, shaft_indices) = models::box_mesh(half, lit);
+                let centre = origin + direction * (length * 0.5);
+
+                let base = vertices.len() as u32;
+                let first = indices.len();
+                vertices.extend(
+                    shaft.iter().map(|v| mua_rhi::Vertex { position: v.position + centre, ..*v }),
+                );
+                indices.extend(shaft_indices.iter().map(|i| base + i));
+                spans.push((axis, first..indices.len()));
+            }
+        }
+
+        self.gizmo = (vertices, indices);
+        self.gizmo_spans = spans;
+    }
+
+    /// The handle under a pixel, if any.
+    ///
+    /// Tested before the scene, matching the draw order: the gizmo is drawn
+    /// over everything, so it is grabbed over everything. The alternative —
+    /// depth-testing the hit — means the handle you can see is sometimes not
+    /// the handle you can click.
+    fn gizmo_hit(&self, x: f32, y: f32, width: u32, height: u32) -> Option<Axis> {
+        let ray = mua_math::ray_through_pixel(
+            &self.camera.matrix(width, height),
+            x,
+            y,
+            mua_math::Viewport::new(width, height),
+        )?;
+        let (vertices, indices) = &self.gizmo;
+
+        let mut best: Option<(Axis, f32)> = None;
+        for (axis, span) in &self.gizmo_spans {
+            for triangle in indices[span.clone()].chunks_exact(3) {
+                let [a, b, c] =
+                    [triangle[0], triangle[1], triangle[2]].map(|i| vertices[i as usize].position);
+                let Some(t) = mua_math::intersect_triangle(ray, a, b, c) else { continue };
+                if best.is_none_or(|(_, nearest)| t < nearest) {
+                    best = Some((*axis, t));
+                }
+            }
+        }
+        best.map(|(axis, _)| axis)
+    }
+
+    /// Starts a drag on `axis`, if the pointer gives a parameter to start from.
+    fn begin_drag(&mut self, axis: Axis, x: f32, y: f32, width: u32, height: u32) {
+        let Some(id) = self.current() else { return };
+        let Some(origin) = self.gizmo_origin() else { return };
+        let Some(grip) = self.axis_parameter(axis, origin, x, y, width, height) else { return };
+        let Some(from) = self.scene.node(id).map(|n| n.local.translation) else { return };
+
+        // Recorded once, here. Recording per frame would make a two-second
+        // drag a stack of sixty undos — the coalescing window is 400 ms and a
+        // drag is as long as a hand takes.
+        self.drag = Some(Drag { axis, node: id, grip, from, recorded: false });
+    }
+
+    /// Where the pointer is along an axis through `origin`.
+    fn axis_parameter(
+        &self,
+        axis: Axis,
+        origin: Vec3,
+        x: f32,
+        y: f32,
+        width: u32,
+        height: u32,
+    ) -> Option<f32> {
+        let ray = mua_math::ray_through_pixel(
+            &self.camera.matrix(width, height),
+            x,
+            y,
+            mua_math::Viewport::new(width, height),
+        )?;
+        mua_math::closest_point_on_line(ray, origin, axis.direction())
+    }
+
+    /// Moves the dragged node so the grip point follows the pointer.
+    fn update_drag(&mut self, x: f32, y: f32, width: u32, height: u32) {
+        let Some(drag) = self.drag else { return };
+        // The axis runs through where the gizmo *started*, not where it is
+        // now. Re-deriving it from the moved node each frame makes the handle
+        // chase the pointer and accelerate away from it.
+        let Some(start_world) = self.world_of(drag.node, drag.from) else { return };
+        let Some(now) = self.axis_parameter(drag.axis, start_world, x, y, width, height) else {
+            return;
+        };
+
+        let delta = drag.axis.direction() * (now - drag.grip);
+        if delta.length_squared() < 1.0e-12 {
+            return;
+        }
+        if !drag.recorded {
+            // Once per drag, on the first movement. Recording per frame would
+            // make a two-second drag a stack of sixty undos: the coalescing
+            // window is 400 ms and a drag is as long as a hand takes.
+            self.record(EditKind::Transform);
+            if let Some(drag) = self.drag.as_mut() {
+                drag.recorded = true;
+            }
+        }
+        // The handle is world-aligned and the translation is the parent's, so
+        // the delta is converted rather than added. A rotated or scaled parent
+        // would otherwise send the node sideways.
+        let Some(local_delta) = self.world_delta_to_local(drag.node, delta) else { return };
+        if let Some(node) = self.scene.node_mut(drag.node) {
+            node.local.translation = drag.from + local_delta;
+        }
+        self.dirty = true;
+    }
+
+    /// The world position a node would have with `local` as its translation.
+    fn world_of(&self, id: NodeId, local: Vec3) -> Option<Vec3> {
+        let node = self.scene.node(id)?;
+        let parent = match node.parent() {
+            Some(parent) => self.scene.world_matrix(parent)?,
+            None => Mat4::IDENTITY,
+        };
+        Some(parent.transform_point3(local))
+    }
+
+    /// Converts a world-space movement into the node's parent's space.
+    fn world_delta_to_local(&self, id: NodeId, delta: Vec3) -> Option<Vec3> {
+        let node = self.scene.node(id)?;
+        let Some(parent) = node.parent() else { return Some(delta) };
+        let inverse = self.scene.world_matrix(parent)?.inverse()?;
+        // A delta is a vector, not a point: transforming it as a point would
+        // add the parent's translation to every drag.
+        Some(inverse.transform_vector3(delta))
+    }
+
     /// Rebuilds one frame of 3D geometry from the lowered scene.
     ///
     /// Every item's vertices are transformed on the CPU into one buffer, so
@@ -606,6 +846,7 @@ impl Editor {
         self.gui.label("ctrl+z undo   ctrl+y redo");
         self.gui.label("arrows orbit  wheel zoom");
         self.gui.label("space  frame selection");
+        self.gui.label("click  select  drag rgb");
         self.gui.end_panel();
     }
 
@@ -679,6 +920,9 @@ impl Editor {
         self.gui.panel("SCENE", 8.0, height as f32 - 86.0, OUTLINER_WIDTH);
         self.gui.stat("nodes", &self.scene.len().to_string());
         self.gui.stat("drawn", &self.ir.len().to_string());
+        if let Some(drag) = self.drag {
+            self.gui.stat("dragging", &format!("{:?}", drag.axis));
+        }
         self.gui.stat(
             "undo",
             &format!(
@@ -794,7 +1038,23 @@ impl Game for Editor {
         // correct: a person clicks what they can see, and what they can see is
         // the last frame.
         if ctx.input.button_pressed(Button::Left) && !self.gui.wants_pointer() {
-            self.pick_at(mouse.x, mouse.y, ctx.size.0, ctx.size.1);
+            // The handle first, in the same order it is drawn: a handle over a
+            // box must grab, not select the box behind it.
+            if let Some(axis) = self.gizmo_hit(mouse.x, mouse.y, ctx.size.0, ctx.size.1) {
+                self.begin_drag(axis, mouse.x, mouse.y, ctx.size.0, ctx.size.1);
+            } else {
+                self.pick_at(mouse.x, mouse.y, ctx.size.0, ctx.size.1);
+            }
+        }
+        if self.drag.is_some() {
+            if ctx.input.button_held(Button::Left) {
+                self.update_drag(mouse.x, mouse.y, ctx.size.0, ctx.size.1);
+            } else {
+                // Ended on the button coming up, wherever the pointer is. A
+                // drag that only ends inside the viewport would stick on when
+                // the pointer leaves the window mid-drag.
+                self.drag = None;
+            }
         }
 
         // Lowering every frame, which the measurement says is free.
@@ -833,6 +1093,28 @@ impl Game for Editor {
                 self.status = Status::Failed(e.to_string());
             }
             profile::counter("editor.triangles").set((indices.len() / 3) as u64);
+        }
+
+        // The gizmo last and on top. Depth-testing it would bury the handle
+        // inside the object it moves, which is the one place a handle is
+        // always needed.
+        self.build_gizmo();
+        let (gizmo_vertices, gizmo_indices) = &self.gizmo;
+        if !gizmo_indices.is_empty() {
+            let view_projection = self.camera.matrix(width, height);
+            if let Err(e) = ctx.device.draw_overlay(
+                width,
+                height,
+                &DrawCall {
+                    vertices: gizmo_vertices,
+                    indices: gizmo_indices,
+                    viewport: Viewport::full(width, height),
+                    cull: CullMode::Back,
+                },
+                &view_projection,
+            ) {
+                self.status = Status::Failed(e.to_string());
+            }
         }
 
         ctx.batch.append(&batch);
@@ -904,6 +1186,9 @@ mod tests {
             camera: Camera::default(),
             geometry: (Vec::new(), Vec::new()),
             spans: Vec::new(),
+            gizmo: (Vec::new(), Vec::new()),
+            gizmo_spans: Vec::new(),
+            drag: None,
             ir: SceneIr::new(),
             pointer: mua_gui::Input::default(),
         };
@@ -1460,5 +1745,216 @@ mod tests {
         editor.geometry = (Vec::new(), Vec::new());
         editor.spans.clear();
         assert_eq!(editor.pick(400.0, 300.0, 800, 600), None);
+    }
+    /// One box at the origin, selected, with the gizmo built.
+    fn with_gizmo() -> Editor {
+        let mut editor = editor();
+        editor.scene = Scene::new();
+        let root = editor.scene.add_root("box", Transform::IDENTITY);
+        if let Some(node) = editor.scene.node_mut(root) {
+            node.meshes = vec![0];
+        }
+        editor.selected = Some(root);
+        editor.loaded = vec![models::unit_box("box")];
+        editor.camera = Camera { yaw: 0.9, pitch: 0.5, distance: 10.0, target: Vec3::ZERO };
+        editor.ir.lower(&editor.scene);
+        editor.build_geometry();
+        editor.build_gizmo();
+        editor
+    }
+
+    /// The pixel a world point lands on, for the gizmo tests' camera.
+    fn pixel(editor: &Editor, point: Vec3) -> (f32, f32) {
+        pixel_of(editor, point, 800, 600)
+    }
+
+    #[test]
+    fn the_gizmo_has_a_handle_on_each_axis() {
+        let editor = with_gizmo();
+        assert_eq!(editor.gizmo_spans.len(), 3);
+        let axes: Vec<Axis> = editor.gizmo_spans.iter().map(|(a, _)| *a).collect();
+        assert_eq!(axes, Axis::ALL.to_vec());
+        assert!(!editor.gizmo.1.is_empty());
+    }
+
+    #[test]
+    fn nothing_selected_means_no_gizmo() {
+        let mut editor = with_gizmo();
+        editor.selected = None;
+        editor.build_gizmo();
+        assert!(editor.gizmo.1.is_empty());
+        assert!(editor.gizmo_hit(400.0, 300.0, 800, 600).is_none());
+    }
+
+    #[test]
+    fn clicking_a_handle_finds_that_axis() {
+        let editor = with_gizmo();
+        let length = editor.gizmo_scale();
+        for axis in Axis::ALL {
+            // Partway along the shaft, which is where a person grabs it.
+            let point = axis.direction() * (length * 0.6);
+            let (x, y) = pixel(&editor, point);
+            assert_eq!(editor.gizmo_hit(x, y, 800, 600), Some(axis), "{axis:?} at {point:?}");
+        }
+    }
+
+    #[test]
+    fn the_gizmo_is_grabbed_in_front_of_the_geometry_it_sits_on() {
+        // The handle is drawn over everything, so it must be hit over
+        // everything — or what you see and what responds are different.
+        let mut editor = with_gizmo();
+        let length = editor.gizmo_scale();
+        let (x, y) = pixel(&editor, Vec3::new(length * 0.6, 0.0, 0.0));
+
+        // The scene would also answer here if the box is big enough to cover
+        // the handle, which is the case this exists for.
+        if let Some(node) = editor.scene.node_mut(editor.selected.expect("selected")) {
+            node.local.scale = Vec3::new(6.0, 6.0, 6.0);
+        }
+        editor.ir.lower(&editor.scene);
+        editor.build_geometry();
+        editor.build_gizmo();
+
+        assert!(editor.pick(x, y, 800, 600).is_some(), "the box covers this pixel");
+        assert_eq!(editor.gizmo_hit(x, y, 800, 600), Some(Axis::X), "the handle still wins");
+    }
+
+    #[test]
+    fn dragging_a_handle_moves_the_node_along_that_axis_only() {
+        let mut editor = with_gizmo();
+        let length = editor.gizmo_scale();
+        let grab = Vec3::new(length * 0.6, 0.0, 0.0);
+        let (x, y) = pixel(&editor, grab);
+
+        editor.begin_drag(Axis::X, x, y, 800, 600);
+        assert!(editor.drag.is_some(), "the drag started");
+
+        // Drag to where the axis passes under a point further along X.
+        let (x2, y2) = pixel(&editor, grab + Vec3::new(3.0, 0.0, 0.0));
+        editor.update_drag(x2, y2, 800, 600);
+
+        let moved =
+            editor.scene.node(editor.selected.expect("selected")).expect("alive").local.translation;
+        assert!((moved.x - 3.0).abs() < 0.05, "moved {moved:?}");
+        assert!(moved.y.abs() < 1.0e-3 && moved.z.abs() < 1.0e-3, "only X: {moved:?}");
+    }
+
+    #[test]
+    fn a_drag_keeps_the_grip_under_the_pointer() {
+        // Grabbing the end of a handle and moving one unit must move the node
+        // one unit — not jump the node's origin to the pointer.
+        let mut editor = with_gizmo();
+        let length = editor.gizmo_scale();
+        let grab = Vec3::new(length * 0.9, 0.0, 0.0);
+        let (x, y) = pixel(&editor, grab);
+        editor.begin_drag(Axis::X, x, y, 800, 600);
+
+        // Press and release without moving: nothing should shift at all.
+        editor.update_drag(x, y, 800, 600);
+        let still =
+            editor.scene.node(editor.selected.expect("s")).expect("alive").local.translation;
+        assert!(still.length() < 1.0e-4, "a click on a handle moved it to {still:?}");
+    }
+
+    #[test]
+    fn a_whole_drag_is_one_undo() {
+        let mut editor = with_gizmo();
+        let depth = editor.history.depth();
+        let length = editor.gizmo_scale();
+        let (x, y) = pixel(&editor, Vec3::new(length * 0.6, 0.0, 0.0));
+        editor.begin_drag(Axis::X, x, y, 800, 600);
+        for step in 1..40 {
+            let (dx, dy) = pixel(&editor, Vec3::new(length * 0.6 + step as f32 * 0.1, 0.0, 0.0));
+            editor.update_drag(dx, dy, 800, 600);
+        }
+        editor.drag = None;
+        assert_eq!(editor.history.depth(), depth + 1, "one drag, one undo");
+
+        editor.undo();
+        let back =
+            editor.scene.node(editor.current().expect("s")).expect("alive").local.translation;
+        assert!(back.length() < 1.0e-4, "undo returned to the start: {back:?}");
+    }
+
+    #[test]
+    fn dragging_a_child_moves_it_in_its_parents_space() {
+        // The handle is world-aligned and the translation is the parent's. A
+        // rotated parent sends the node sideways if the delta is not converted.
+        let mut editor = editor();
+        editor.scene = Scene::new();
+        let parent = editor.scene.add_root("parent", Transform::IDENTITY);
+        if let Some(node) = editor.scene.node_mut(parent) {
+            // A quarter turn about Y: the parent's +X is the world's -Z.
+            node.local.rotation =
+                Quat::from_axis_angle(Vec3::Y, std::f32::consts::FRAC_PI_2).normalize();
+        }
+        let child = editor.scene.add_child(parent, "child", Transform::IDENTITY).expect("child");
+        if let Some(node) = editor.scene.node_mut(child) {
+            node.meshes = vec![0];
+        }
+        editor.selected = Some(child);
+        editor.loaded = vec![models::unit_box("box")];
+        editor.camera = Camera { yaw: 0.9, pitch: 0.5, distance: 10.0, target: Vec3::ZERO };
+        editor.ir.lower(&editor.scene);
+        editor.build_geometry();
+        editor.build_gizmo();
+
+        let length = editor.gizmo_scale();
+        let grab = Vec3::new(length * 0.6, 0.0, 0.0);
+        let (x, y) = pixel(&editor, grab);
+        editor.begin_drag(Axis::X, x, y, 800, 600);
+        let (x2, y2) = pixel(&editor, grab + Vec3::new(2.0, 0.0, 0.0));
+        editor.update_drag(x2, y2, 800, 600);
+
+        // It must end up two units along *world* X, whatever that is locally.
+        let world = editor.scene.world_matrix(child).expect("alive").transform_point3(Vec3::ZERO);
+        assert!((world.x - 2.0).abs() < 0.05, "world {world:?}");
+        assert!(world.z.abs() < 0.05, "and nowhere else: {world:?}");
+    }
+
+    #[test]
+    fn a_handle_seen_end_on_refuses_the_drag_rather_than_flinging_it() {
+        // Looking straight down an axis, every point on it is equally close
+        // and the parameter is meaningless.
+        let mut editor = with_gizmo();
+        editor.camera = Camera { yaw: 0.0, pitch: 0.0, distance: 10.0, target: Vec3::ZERO };
+        editor.build_gizmo();
+        let (x, y) = pixel(&editor, Vec3::ZERO);
+        editor.begin_drag(Axis::Z, x, y, 800, 600);
+        assert!(editor.drag.is_none(), "no parameter, no drag");
+
+        let before =
+            editor.scene.node(editor.selected.expect("s")).expect("alive").local.translation;
+        editor.update_drag(x + 50.0, y, 800, 600);
+        let after =
+            editor.scene.node(editor.selected.expect("s")).expect("alive").local.translation;
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn the_gizmo_keeps_its_size_on_screen_as_the_camera_pulls_back() {
+        // In world units a handle is a speck on a terrain tile and swallows a
+        // doorknob.
+        let mut editor = with_gizmo();
+        let near = editor.gizmo_scale();
+        editor.camera.distance *= 4.0;
+        let far = editor.gizmo_scale();
+        assert!((far / near - 4.0).abs() < 1.0e-3, "{near} {far}");
+    }
+
+    #[test]
+    fn clicking_a_handle_without_moving_is_not_an_edit() {
+        // An undo stack with a no-op in it is an undo stack nobody trusts.
+        let mut editor = with_gizmo();
+        let depth = editor.history.depth();
+        let length = editor.gizmo_scale();
+        let (x, y) = pixel(&editor, Vec3::new(length * 0.6, 0.0, 0.0));
+
+        editor.begin_drag(Axis::X, x, y, 800, 600);
+        editor.update_drag(x, y, 800, 600);
+        editor.drag = None;
+
+        assert_eq!(editor.history.depth(), depth, "nothing moved, nothing recorded");
+        assert!(!editor.dirty, "and the file is not dirty");
     }
 }
