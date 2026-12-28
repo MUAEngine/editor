@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 Maifee Ul Asad
+[package]
+name         = "mua-editor"
+description  = "MUA Engine — the scene editor"
+version.workspace      = true
+edition.workspace      = true
+rust-version.workspace = true
+authors.workspace      = true
+license.workspace      = true
+repository.workspace   = true
+
+[dependencies]
+mua-math.workspace    = true
+mua-scene.workspace   = true
+mua-gui.workspace     = true
+mua-sprite.workspace  = true
+mua-app.workspace     = true
+mua-platform.workspace = true
+mua-profile.workspace = true
+mua-rhi.workspace     = true
+
+[[bin]]
+name = "mua-editor"
+path = "src/main.rs"
+
+[lints]
+workspace = true
