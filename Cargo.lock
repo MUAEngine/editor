@@ -219,7 +219,7 @@ dependencies = [
 [[package]]
 name = "mua-scene"
 version = "2027.1.0"
-source = "git+https://github.com/MUAEngine/scene?branch=main#f9b7e48e00b87576ae79e58f8a60211bd2e8cfde"
+source = "git+https://github.com/MUAEngine/scene?branch=main#ec2f6d4438b833826344fc4eec3d8e976ed4e81c"
 dependencies = [
  "mua-assets",
  "mua-math",

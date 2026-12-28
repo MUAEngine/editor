@@ -799,6 +799,12 @@ fn main() -> ExitCode {
     println!("  file      {}", path.display());
     let editor = Editor::new(path);
     println!("  scene     {} nodes", editor.scene.len());
+    // A file that would not load says so here as well as in the HUD. The
+    // status bar is no use to someone who ran this from a terminal and is
+    // looking at an empty outliner wondering which of the two is lying.
+    if let Status::Failed(why) = &editor.status {
+        eprintln!("  ERROR     {why}");
+    }
 
     match app.run(editor) {
         Ok(()) => ExitCode::SUCCESS,
