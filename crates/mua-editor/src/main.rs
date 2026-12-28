@@ -556,9 +556,15 @@ impl Editor {
         self.gui.end_panel();
     }
 
-    fn build_ui(&mut self, width: u32, height: u32, input: mua_gui::Input) {
+    /// Builds one frame of UI from the pointer `update` snapshotted.
+    ///
+    /// Takes no input argument on purpose. It used to, and `render` passed a
+    /// zeroed one: every widget hit-tested against a mouse at the origin with
+    /// the button up, so the outliner's rows were decoration. One source of
+    /// pointer state makes that mistake unavailable rather than merely fixed.
+    fn build_ui(&mut self, width: u32, height: u32) {
         let _scope = profile::scope("editor.ui");
-        self.gui.begin_frame(width, height, input);
+        self.gui.begin_frame(width, height, self.pointer);
 
         // --- Outliner
         self.gui.panel("OUTLINER", 8.0, 8.0, OUTLINER_WIDTH);
@@ -735,8 +741,7 @@ impl Game for Editor {
         let _scope = profile::scope("editor.render");
         let (width, height) = ctx.size;
 
-        let input = mua_gui::Input { mouse_x: 0.0, mouse_y: 0.0, mouse_down: false, wheel: 0.0 };
-        self.build_ui(width, height, input);
+        self.build_ui(width, height);
         let commands = self.gui.end_frame();
 
         let mut batch = SpriteBatch::with_capacity(1024);
@@ -991,11 +996,7 @@ mod tests {
         // panels produce nothing, the window is blank and nothing says why.
         let mut editor = editor();
         editor.ir.lower(&editor.scene);
-        editor.build_ui(
-            1280,
-            720,
-            mua_gui::Input { mouse_x: 0.0, mouse_y: 0.0, mouse_down: false, wheel: 0.0 },
-        );
+        editor.build_ui(1280, 720);
         let commands = editor.gui.end_frame();
         assert!(commands.len() > 20, "only {} commands", commands.len());
 
@@ -1214,5 +1215,58 @@ mod tests {
         let expected =
             editor.scene.world_matrix(child).expect("alive").transform_point3(Vec3::ZERO);
         assert_eq!(editor.camera.target, expected);
+    }
+    /// Drives one `build_ui` with the pointer in a given state.
+    fn ui_frame(editor: &mut Editor, x: f32, y: f32, down: bool) {
+        editor.ir.lower(&editor.scene);
+        editor.pointer = mua_gui::Input { mouse_x: x, mouse_y: y, mouse_down: down, wheel: 0.0 };
+        editor.build_ui(1280, 720);
+        editor.gui.end_frame();
+    }
+
+    /// Where the UI drew a piece of text, so a test clicks what it can see
+    /// rather than a hard-coded row height that the theme owns.
+    fn text_at(editor: &mut Editor, needle: &str) -> (f32, f32) {
+        editor.ir.lower(&editor.scene);
+        editor.pointer = mua_gui::Input::default();
+        editor.build_ui(1280, 720);
+        let found = editor.gui.commands().iter().find_map(|c| match c {
+            mua_gui::DrawCommand::Text { x, y, text, .. } if text.contains(needle) => {
+                Some((*x, *y))
+            }
+            _ => None,
+        });
+        editor.gui.end_frame();
+        found.unwrap_or_else(|| panic!("the UI never drew {needle:?}"))
+    }
+
+    #[test]
+    fn clicking_an_outliner_row_selects_that_node() {
+        // The UI was built with a zeroed pointer, so no row could ever be
+        // clicked and the outliner was decoration.
+        let mut editor = editor();
+        let order: Vec<NodeId> = editor.scene.iter_depth_first().collect();
+        editor.selected = Some(order[0]);
+        let child = editor.scene.node(order[1]).expect("alive").name.clone();
+        let (x, y) = text_at(&mut editor, &child);
+
+        // A click is a press and a release in that order, which is what makes
+        // a drag off a row not a click.
+        ui_frame(&mut editor, x + 4.0, y, true);
+        ui_frame(&mut editor, x + 4.0, y, false);
+
+        assert_eq!(editor.selected, Some(order[1]), "the row under the pointer");
+    }
+
+    #[test]
+    fn the_ui_captures_the_pointer_over_a_panel() {
+        // What keeps a click on the outliner from also picking in the viewport
+        // behind it.
+        let mut editor = editor();
+        ui_frame(&mut editor, 60.0, 60.0, false);
+        assert!(editor.gui.wants_pointer(), "over the outliner");
+
+        ui_frame(&mut editor, 640.0, 400.0, false);
+        assert!(!editor.gui.wants_pointer(), "out in the viewport");
     }
 }
